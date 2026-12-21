@@ -44,6 +44,8 @@ flowchart LR
 
 ## 3. Decisões de engenharia e trade-offs
 
+As decisões que mudam a arquitetura ficam registradas como ADRs em [`docs/adr/`](docs/adr/).
+
 **Busca híbrida (BM25 + vetorial, fundidas por RRF).** A busca vetorial acerta paráfrases ("notícia ruim" → SPIKES), mas é fraca com termos exatos (OncPal, Braden). A BM25 é o contrário. O RRF combina as duas listas pela posição de cada documento. *Trade-off:* uma chamada de busca um pouco mais pesada, sem custo extra de LLM.
 
 **Synonym map clínico ([`data/sinonimos.txt`](data/sinonimos.txt)).** O corpus usa "déficit cognitivo" e o usuário pergunta "demência". Nem o embedding nem a BM25 garantem essa ponte. Os sinônimos são expandidos na consulta, **sem reindexar**, e ficam num arquivo de texto que uma pessoa da área clínica pode revisar. *Limitação:* só valem para a parte textual da busca.
@@ -54,7 +56,7 @@ flowchart LR
 
 **Groundedness no prompt.** Uso exclusivo do contexto, formato fixo (Resposta / Fonte / Limitação) e uma frase de recusa padronizada, que torna a recusa **verificável automaticamente** na avaliação.
 
-**Contrato único de consulta.** `responder()` devolve uma `Consulta` com tudo o que aconteceu: documentos e scores, tokens, latência por etapa, se recusou (e por quê) e erro **tipado** (rate limit, filtro de conteúdo, falha de busca...). A CLI e o `eval.py` consomem o mesmo objeto, então a avaliação mede exatamente o caminho de produção, inclusive a recusa sem GPT quando a busca não traz documentos. Falha técnica nunca vira recusa: uma queda do Search aparece como erro, e não como "não encontrei informações".
+**Contrato único de consulta.** `responder()` devolve uma `Consulta` com tudo o que aconteceu: documentos e scores, tokens, latência por etapa, se recusou (e por quê) e erro **tipado** (rate limit, filtro de conteúdo, falha de busca...). A CLI e o `eval.py` consomem o mesmo objeto, então a avaliação mede exatamente o caminho de produção, inclusive a recusa sem GPT quando a busca não traz documentos. Falha técnica nunca vira recusa: uma queda do Search aparece como erro, e não como "não encontrei informações". Detalhes em [ADR-0001](docs/adr/0001-contrato-consulta.md).
 
 **Testabilidade por injeção de dependência.** O pipeline recebe os clientes prontos, então os testes rodam com fakes, sem custo e sem rede.
 
