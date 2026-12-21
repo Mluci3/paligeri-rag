@@ -1,5 +1,7 @@
 # Paligeri RAG: busca clínica fundamentada em Cuidados Paliativos e Geriatria
 
+[![testes](https://github.com/Mluci3/paligeri-rag/actions/workflows/testes.yml/badge.svg)](https://github.com/Mluci3/paligeri-rag/actions/workflows/testes.yml)
+
 Pipeline de **Retrieval-Augmented Generation (RAG)** em Azure para responder perguntas clínicas **somente** com base em material de referência (Manual ANCP), citando a fonte e recusando quando a informação não está no corpus.
 
 > ⚠️ Projeto acadêmico de engenharia. **Não é ferramenta de apoio à decisão clínica** e não substitui avaliação profissional.

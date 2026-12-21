@@ -1,10 +1,19 @@
+# Versões fixas (==): a CI e qualquer instalação nova testam exatamente o que
+# foi validado contra o Azure. Para atualizar: subir a versão aqui, rodar os
+# testes e um `python -m paligeri.eval --julgar`, e só então commitar.
+
 # Azure
-openai>=1.30.0
-azure-search-documents>=11.4.0
-azure-core>=1.30.0
+openai==2.36.0
+azure-search-documents==12.0.0
+azure-core==1.41.0
 
 # Configuração
-python-dotenv>=1.0.0
+python-dotenv==1.2.2
 
-# Leitura de PDF no loader.py (Manual ANCP)
-pypdf>=4.0.0
+# Leitura de PDF no loader.py (Manual ANCP).
+# Ainda não validada com um PDF real: nenhum teste cobre ler_pdf().
+pypdf==7.4.2
+
+# Usada diretamente pelos testes (simulam erros HTTP da API OpenAI);
+# já vem como dependência do openai 2.x — fixada para não divergir.
+httpx==0.28.1
