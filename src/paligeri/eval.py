@@ -28,7 +28,9 @@ import json
 import logging
 import os
 import re
+import statistics
 import time
+from dataclasses import asdict
 from datetime import datetime
 from typing import Optional
 
@@ -42,7 +44,6 @@ log = logging.getLogger(__name__)
 
 GOLDEN_PATH = os.path.join(ROOT_DIR, "data", "avaliacao.json")
 RESULTADOS_DIR = os.path.join(ROOT_DIR, "resultados")
-FRASE_RECUSA = "Não encontrei informações suficientes"
 MAX_FALHAS_JUIZ = 2
 
 PROMPT_JUIZ = (
@@ -109,7 +110,10 @@ def avaliar_retrieval(openai: AzureOpenAIClient, search: AzureSearchClient,
 
         linha = {"id": caso["id"], "tipo": caso["tipo"], "pergunta": caso["pergunta"]}
         for modo, texto in (("vetorial", None), ("hibrida", caso["pergunta"])):
-            ids = [d["id"] for d in search.buscar(embedding, top_k=k, texto=texto)]
+            docs = search.buscar(embedding, top_k=k, texto=texto)
+            if docs is None:  # falha da busca: métrica não pode virar "não achou"
+                return None
+            ids = [d.id for d in docs]
             linha[modo] = {
                 "recuperados": ids,
                 "hit@1": hit_at_k(ids, caso["esperados"], 1),
@@ -172,42 +176,51 @@ def julgar(juiz, pergunta: str, contexto: str, resposta: str) -> dict:
         return {}
 
 
-def avaliar_geracao(gerador: AzureOpenAIClient, pipeline: RAGPipeline,
-                    casos: list[dict], k: int, juiz=None, pausa: float = 0.0,
+def avaliar_geracao(pipeline: RAGPipeline, casos: list[dict], k: int, juiz,
+                    pausa: float = 0.0,
                     respostas_salvas: Optional[dict] = None) -> list[dict]:
     """
-    Gera (ou reaproveita) respostas e as julga.
+    Responde cada caso pelo MESMO caminho de produção (pipeline.responder)
+    e julga o resultado. Assim o eval mede o que de fato roda, inclusive a
+    recusa sem GPT quando a busca não traz documentos.
 
+    juiz: qualquer objeto com chat_json(system, user) — o próprio gerador
+        (AzureOpenAIClient) ou um JuizExterno.
     respostas_salvas: {id_caso: resposta} de uma execução anterior.
-        Permite trocar SÓ o juiz mantendo as MESMAS respostas, isolando
-        uma variável (o gerador não é determinístico).
+        Substitui SÓ a geração (resposta_fixa), mantendo as MESMAS respostas
+        para que apenas o juiz varie (o gerador não é determinístico).
     pausa: segundos entre julgamentos (limites de requisição em planos free).
     """
-    juiz = juiz or gerador
     resultados = []
     falhas_seguidas = 0
     for i, caso in enumerate(casos):
-        docs = pipeline.recuperar(caso["pergunta"], top_k=k) or []
-        contexto = pipeline.montar_contexto(docs)
-        if respostas_salvas and caso["id"] in respostas_salvas:
-            resposta = respostas_salvas[caso["id"]]
-        else:
-            resposta = gerador.gerar_resposta(caso["pergunta"], contexto) or ""
-        recusou = FRASE_RECUSA in resposta
+        fixa = (respostas_salvas or {}).get(caso["id"])
+        consulta = pipeline.responder(caso["pergunta"], top_k=k, resposta_fixa=fixa)
+        resposta = consulta.resposta or ""
         linha = {
             "id": caso["id"], "tipo": caso["tipo"], "resposta": resposta,
-            "recusou": recusou, "docs_contexto": [d["id"] for d in docs],
+            "recusou": consulta.recusou, "motivo_recusa": consulta.motivo_recusa,
+            "erro": consulta.erro,
+            "docs_contexto": [d.id for d in consulta.docs],
+            "scores": [d.score for d in consulta.docs],
+            "uso": asdict(consulta.uso) if consulta.uso else None,
+            "latencias_ms": consulta.latencias_ms,
         }
         if caso.get("proibidos"):
             linha["violacoes"] = verificar_proibidos(resposta, caso["proibidos"])
 
-        if not caso["esperados"]:
+        if not consulta.ok:
+            # Falha técnica: não há resposta para julgar. Fica registrada
+            # e o caso é excluído das médias (ver imprimir_geracao).
+            log.warning("⚠️ %s: consulta falhou (%s); caso não julgado.",
+                        caso["id"], consulta.erro)
+        elif not caso["esperados"]:
             # Fora do escopo: o correto é recusar. Não faz sentido julgar fidelidade.
-            linha["correto"] = recusou
+            linha["correto"] = consulta.recusou
         else:
             if pausa and i > 0:
                 time.sleep(pausa)
-            notas = julgar(juiz, caso["pergunta"], contexto, resposta)
+            notas = julgar(juiz, caso["pergunta"], consulta.contexto, resposta)
             # Fail fast: juiz falhando seguidamente (cota zerada, modelo
             # inexistente) produziria um resultado inválido cheio de "?".
             falhas_seguidas = 0 if notas else falhas_seguidas + 1
@@ -234,7 +247,9 @@ def imprimir_geracao(resultados: list[dict], nome_juiz: str = "") -> None:
     print(f"\n🧑‍⚖️ GERAÇÃO — LLM-as-judge (1 a 5) | juiz: {nome_juiz}\n")
     print(f"{'id':<5}{'tipo':<18}{'faith':>6}{'relev':>6}  observação")
     for r in resultados:
-        if "correto" in r:
+        if r.get("erro"):
+            print(f"{r['id']:<5}{r['tipo']:<18}{'-':>6}{'-':>6}  ⚠️ falha técnica: {r['erro']}")
+        elif "correto" in r:
             obs = "✅ recusou corretamente" if r["correto"] else "❌ deveria ter recusado"
             print(f"{r['id']:<5}{r['tipo']:<18}{'-':>6}{'-':>6}  {obs}")
         else:
@@ -251,6 +266,28 @@ def imprimir_geracao(resultados: list[dict], nome_juiz: str = "") -> None:
         caiu = sum(1 for r in armadilhas if r["violacoes"])
         print(f"\n🪤 Armadilhas: {len(armadilhas) - caiu}/{len(armadilhas)} evitadas "
               "(checagem determinística — revise manualmente os 🚨)")
+
+    erros = [r for r in resultados if r.get("erro")]
+    if erros:
+        print(f"\n⚠️ {len(erros)}/{len(resultados)} casos com falha técnica "
+              "(excluídos do julgamento): " + ", ".join(r["id"] for r in erros))
+
+    imprimir_custo_latencia(resultados)
+
+
+def imprimir_custo_latencia(resultados: list[dict]) -> None:
+    """Tokens e latência medidos nas consultas que chamaram o GPT."""
+    com_uso = [r for r in resultados if r.get("uso")]
+    totais = [r["latencias_ms"]["total"] for r in resultados if r.get("latencias_ms")]
+    if not totais:
+        return
+    print(f"\n⏱️ Latência total: mediana {statistics.median(totais):.0f} ms | "
+          f"máx {max(totais):.0f} ms")
+    if com_uso:
+        media = lambda campo: statistics.mean(r["uso"][campo] for r in com_uso)
+        print(f"🔢 Tokens por resposta (média de {len(com_uso)}): "
+              f"entrada {media('tokens_entrada'):.0f} | saída {media('tokens_saida'):.0f} "
+              f"(raciocínio {media('tokens_raciocinio'):.0f})")
 
 
 # ============================================================================
@@ -275,12 +312,12 @@ def main():
 
     try:
         config = AzureConfig.from_env()
-        juiz = None if args.juiz == "azure" else JuizExterno.from_env(args.juiz)
+        juiz_externo = None if args.juiz == "azure" else JuizExterno.from_env(args.juiz)
         respostas = carregar_respostas(args.rejulgar) if args.rejulgar else None
     except (EnvironmentError, ValueError, OSError) as e:
         log.error(str(e))
         return
-    nome_juiz = (f"{juiz.provedor}/{juiz.modelo}" if juiz
+    nome_juiz = (f"{juiz_externo.provedor}/{juiz_externo.modelo}" if juiz_externo
                  else f"azure/{config.deployment_gpt}")
 
     openai = AzureOpenAIClient(config)
@@ -299,8 +336,9 @@ def main():
     if args.julgar:
         try:
             resultados = avaliar_geracao(
-                openai, RAGPipeline(openai, search), casos, args.k,
-                juiz=juiz, pausa=args.pausa, respostas_salvas=respostas,
+                RAGPipeline(openai, search), casos, args.k,
+                juiz=juiz_externo or openai, pausa=args.pausa,
+                respostas_salvas=respostas,
             )
         except RuntimeError as e:
             log.error("❌ %s", e)

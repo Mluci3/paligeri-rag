@@ -20,11 +20,18 @@ from dataclasses import dataclass
 from typing import Optional
 
 from dotenv import load_dotenv
-from openai import AzureOpenAI, OpenAI, APIError, APIConnectionError, RateLimitError
+from openai import (
+    AzureOpenAI, OpenAI, APIError, APIConnectionError, BadRequestError, RateLimitError,
+)
 from azure.search.documents import SearchClient
 from azure.search.documents.models import VectorizedQuery
 from azure.core.credentials import AzureKeyCredential
 from azure.core.exceptions import AzureError
+
+from paligeri.contrato import (
+    ERRO_API, ERRO_CONEXAO, ERRO_FILTRO, ERRO_RATE_LIMIT, ERRO_VAZIA,
+    FRASE_RECUSA, DocRecuperado, Geracao, Uso,
+)
 
 # ============================================================================
 # LOGS
@@ -219,61 +226,96 @@ class AzureOpenAIClient:
             log.error("❌ Erro na API OpenAI (embeddings em lote): %s", str(e))
             return None
 
-    def gerar_resposta(self, query: str, contexto: str) -> Optional[str]:
+    def gerar_resposta(self, query: str, contexto: str) -> Geracao:
         """
         Gera resposta fundamentada nos documentos recuperados (RAG).
 
         System prompt com regras de groundedness:
         - Responde APENAS com base nos documentos fornecidos
-        - Recusa claramente quando informação não está disponível
+        - Recusa com a frase padronizada (contrato.FRASE_RECUSA)
         - Cita a fonte de cada afirmação
-        - Não inventa, não itera, não completa com conhecimento externo
+        - Não interpola entre documentos
 
+        Devolve Geracao: texto + tokens usados, ou erro TIPADO (rate limit,
+        conexão, filtro de conteúdo...) em vez de um None indistinto.
         Parâmetros de geração: ver _params_geracao() (clássico x raciocínio).
         """
-        try:
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "Você é um assistente clínico especializado em cuidados paliativos e geriatria. "
-                        "Seu único papel é responder perguntas com base nos documentos fornecidos pelo usuário.\n\n"
-                        "REGRAS OBRIGATÓRIAS:\n"
-                        "1. Use EXCLUSIVAMENTE as informações presentes nos documentos fornecidos.\n"
-                        "2. NUNCA invente, suponha ou complemente com conhecimento externo.\n"
-                        "3. NUNCA crie exemplos, casos clínicos ou situações não descritas nos documentos.\n"
-                        "4. Se a pergunta não puder ser respondida com os documentos, responda EXATAMENTE:\n"
-                        "   'Não encontrei informações suficientes nos documentos disponíveis para responder a esta pergunta.'\n"
-                        "5. Cite sempre o título do documento de onde a informação foi extraída.\n"
-                        "6. Não interpole entre documentos para criar conclusões não explícitas.\n\n"
-                        "FORMATO OBRIGATÓRIO DA RESPOSTA:\n"
-                        "- Resposta: <resposta direta baseada nos documentos>\n"
-                        "- Fonte: <título do documento utilizado>\n"
-                        "- Limitação: <o que os documentos NÃO cobrem sobre a pergunta, se houver>\n"
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"Documentos relevantes:\n\n{contexto}\n\n"
-                        f"Pergunta: {query}"
-                    )
-                }
-            ]
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Você é um assistente clínico especializado em cuidados paliativos e geriatria. "
+                    "Seu único papel é responder perguntas com base nos documentos fornecidos pelo usuário.\n\n"
+                    "REGRAS OBRIGATÓRIAS:\n"
+                    "1. Use EXCLUSIVAMENTE as informações presentes nos documentos fornecidos.\n"
+                    "2. NUNCA invente, suponha ou complemente com conhecimento externo.\n"
+                    "3. NUNCA crie exemplos, casos clínicos ou situações não descritas nos documentos.\n"
+                    "4. Se a pergunta não puder ser respondida com os documentos, responda EXATAMENTE:\n"
+                    f"   '{FRASE_RECUSA}'\n"
+                    "5. Cite sempre o título do documento de onde a informação foi extraída.\n"
+                    "6. Não interpole entre documentos para criar conclusões não explícitas.\n\n"
+                    "FORMATO OBRIGATÓRIO DA RESPOSTA:\n"
+                    "- Resposta: <resposta direta baseada nos documentos>\n"
+                    "- Fonte: <título do documento utilizado>\n"
+                    "- Limitação: <o que os documentos NÃO cobrem sobre a pergunta, se houver>\n"
+                )
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Documentos relevantes:\n\n{contexto}\n\n"
+                    f"Pergunta: {query}"
+                )
+            }
+        ]
 
+        try:
             response = self._client.chat.completions.create(
                 model=self._config.deployment_gpt,
                 messages=messages,
                 **self._params_geracao(800),
             )
-            return self._extrair_texto(response)
-
-        except RateLimitError:
-            log.error("❌ Rate limit atingido (GPT). Aguarde e tente novamente.")
-            return None
         except APIError as e:
-            log.error("❌ Erro na API OpenAI (GPT): %s", str(e))
+            erro = self._classificar_erro(e)
+            log.error("❌ Erro na geração (%s): %s", erro, str(e))
+            return Geracao(texto=None, erro=erro)
+
+        escolha = response.choices[0]
+        uso = self._extrair_uso(response)
+        if escolha.finish_reason == "content_filter":
+            log.error("❌ Resposta bloqueada pelo filtro de conteúdo do Azure.")
+            return Geracao(None, uso, escolha.finish_reason, ERRO_FILTRO)
+        texto = self._extrair_texto(response)
+        return Geracao(texto, uso, escolha.finish_reason, None if texto else ERRO_VAZIA)
+
+    @staticmethod
+    def _classificar_erro(e: APIError) -> str:
+        """
+        Traduz a exceção da API num tipo de erro do contrato.
+        Ordem importa: RateLimitError e APIConnectionError são subclasses de APIError.
+        O filtro de conteúdo do Azure chega como 400 com code='content_filter'
+        (prompt bloqueado); o bloqueio da SAÍDA vem em finish_reason.
+        """
+        if isinstance(e, RateLimitError):
+            return ERRO_RATE_LIMIT
+        if isinstance(e, APIConnectionError):
+            return ERRO_CONEXAO
+        if isinstance(e, BadRequestError) and getattr(e, "code", None) == "content_filter":
+            return ERRO_FILTRO
+        return ERRO_API
+
+    @staticmethod
+    def _extrair_uso(response) -> Optional[Uso]:
+        """Tokens da resposta (tolerante: campos ausentes viram 0)."""
+        usage = getattr(response, "usage", None)
+        if usage is None:
             return None
+        detalhes = getattr(usage, "completion_tokens_details", None)
+        return Uso(
+            tokens_entrada=getattr(usage, "prompt_tokens", 0) or 0,
+            tokens_saida=getattr(usage, "completion_tokens", 0) or 0,
+            tokens_raciocinio=getattr(detalhes, "reasoning_tokens", 0) or 0,
+        )
 
     def chat_json(self, system: str, user: str, max_tokens: int = 300) -> Optional[str]:
         """
@@ -433,7 +475,7 @@ class AzureSearchClient:
         embedding: list[float],
         top_k: int = 3,
         texto: Optional[str] = None,
-    ) -> list[dict]:
+    ) -> Optional[list[DocRecuperado]]:
         """
         Busca no índice. Dois modos:
 
@@ -447,6 +489,12 @@ class AzureSearchClient:
 
         No modo híbrido, a parte vetorial busca HYBRID_K_VIZINHOS candidatos
         para que o RRF tenha material para fundir; `top` corta no final.
+
+        Retorno: lista (possivelmente vazia = nada encontrado) ou None em
+        caso de FALHA da busca. A distinção importa: falha técnica não pode
+        virar "não há documentos" e, com isso, uma recusa silenciosa.
+        O score (@search.score) acompanha cada documento; a escala depende
+        do modo (RRF na híbrida, cosseno na vetorial) — não compare entre modos.
         """
         try:
             k_vetorial = top_k if texto is None else max(top_k, HYBRID_K_VIZINHOS)
@@ -464,19 +512,20 @@ class AzureSearchClient:
             )
 
             documentos = []
-            for i, result in enumerate(results):
-                documentos.append({
-                    "id": result["id"],
-                    "titulo": result["titulo"],
-                    "conteudo": result["conteudo"],
-                    "categoria": result["categoria"]
-                })
-                if i + 1 >= top_k:
+            for result in results:
+                documentos.append(DocRecuperado(
+                    id=result["id"],
+                    titulo=result["titulo"],
+                    conteudo=result["conteudo"],
+                    categoria=result["categoria"],
+                    score=result.get("@search.score"),
+                ))
+                if len(documentos) >= top_k:
                     break
 
             log.info("🔍 %d documentos encontrados.", len(documentos))
             return documentos
 
         except AzureError as e:
-            log.error("❌ Erro na busca vetorial: %s", str(e))
-            return []
+            log.error("❌ Erro na busca: %s", str(e))
+            return None

@@ -1,5 +1,7 @@
 # Paligeri RAG: busca clínica fundamentada em Cuidados Paliativos e Geriatria
 
+[![testes](https://github.com/Mluci3/paligeri-rag/actions/workflows/testes.yml/badge.svg)](https://github.com/Mluci3/paligeri-rag/actions/workflows/testes.yml)
+
 Pipeline de **Retrieval-Augmented Generation (RAG)** em Azure para responder perguntas clínicas **somente** com base em material de referência (Manual ANCP), citando a fonte e recusando quando a informação não está no corpus.
 
 > ⚠️ Projeto acadêmico de engenharia. **Não é ferramenta de apoio à decisão clínica** e não substitui avaliação profissional.
@@ -36,12 +38,15 @@ flowchart LR
 |---|---|
 | [`loader.py`](src/paligeri/loader.py) | Lê `.md`/`.pdf` e divide em chunks respeitando seções, com overlap |
 | [`indexer.py`](src/paligeri/indexer.py) | Gera embeddings e envia para o índice (idempotente por `id`) |
-| [`rag.py`](src/paligeri/rag.py) | Busca híbrida, montagem do contexto e geração |
+| [`rag.py`](src/paligeri/rag.py) | Busca híbrida, montagem do contexto e geração; `responder()` é o único caminho de inferência |
+| [`contrato.py`](src/paligeri/contrato.py) | Objeto `Consulta`: docs + scores, tokens, latência por etapa, recusa e erro tipado |
 | [`config.py`](src/paligeri/config.py) | Configuração imutável e clientes Azure (injeção de dependência) |
 | [`setup_search.py`](src/paligeri/setup_search.py) | Schema do índice e synonym map **como código** |
 | [`eval.py`](src/paligeri/eval.py) | Avaliação de retrieval e de geração |
 
 ## 3. Decisões de engenharia e trade-offs
+
+As decisões que mudam a arquitetura ficam registradas como ADRs em [`docs/adr/`](docs/adr/).
 
 **Busca híbrida (BM25 + vetorial, fundidas por RRF).** A busca vetorial acerta paráfrases ("notícia ruim" → SPIKES), mas é fraca com termos exatos (OncPal, Braden). A BM25 é o contrário. O RRF combina as duas listas pela posição de cada documento. *Trade-off:* uma chamada de busca um pouco mais pesada, sem custo extra de LLM.
 
@@ -53,7 +58,9 @@ flowchart LR
 
 **Groundedness no prompt.** Uso exclusivo do contexto, formato fixo (Resposta / Fonte / Limitação) e uma frase de recusa padronizada, que torna a recusa **verificável automaticamente** na avaliação.
 
-**Testabilidade por injeção de dependência.** O pipeline recebe os clientes prontos, então os 39 testes rodam com fakes, sem custo e sem rede.
+**Contrato único de consulta.** `responder()` devolve uma `Consulta` com tudo o que aconteceu: documentos e scores, tokens, latência por etapa, se recusou (e por quê) e erro **tipado** (rate limit, filtro de conteúdo, falha de busca...). A CLI e o `eval.py` consomem o mesmo objeto, então a avaliação mede exatamente o caminho de produção, inclusive a recusa sem GPT quando a busca não traz documentos. Falha técnica nunca vira recusa: uma queda do Search aparece como erro, e não como "não encontrei informações". Detalhes em [ADR-0001](docs/adr/0001-contrato-consulta.md).
+
+**Testabilidade por injeção de dependência.** O pipeline recebe os clientes prontos, então os testes rodam com fakes, sem custo e sem rede.
 
 ## 4. Avaliação
 
