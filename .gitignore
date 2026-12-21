@@ -15,3 +15,6 @@ venv/
 
 # Fontes originais (ex.: Manual ANCP) — direitos autorais, não publicar
 data/raw/
+
+# Planejamento local — não versionar
+PLANO_AJUSTES.md
