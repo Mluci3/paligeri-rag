@@ -36,7 +36,8 @@ flowchart LR
 |---|---|
 | [`loader.py`](src/paligeri/loader.py) | Lê `.md`/`.pdf` e divide em chunks respeitando seções, com overlap |
 | [`indexer.py`](src/paligeri/indexer.py) | Gera embeddings e envia para o índice (idempotente por `id`) |
-| [`rag.py`](src/paligeri/rag.py) | Busca híbrida, montagem do contexto e geração |
+| [`rag.py`](src/paligeri/rag.py) | Busca híbrida, montagem do contexto e geração; `responder()` é o único caminho de inferência |
+| [`contrato.py`](src/paligeri/contrato.py) | Objeto `Consulta`: docs + scores, tokens, latência por etapa, recusa e erro tipado |
 | [`config.py`](src/paligeri/config.py) | Configuração imutável e clientes Azure (injeção de dependência) |
 | [`setup_search.py`](src/paligeri/setup_search.py) | Schema do índice e synonym map **como código** |
 | [`eval.py`](src/paligeri/eval.py) | Avaliação de retrieval e de geração |
@@ -53,7 +54,9 @@ flowchart LR
 
 **Groundedness no prompt.** Uso exclusivo do contexto, formato fixo (Resposta / Fonte / Limitação) e uma frase de recusa padronizada, que torna a recusa **verificável automaticamente** na avaliação.
 
-**Testabilidade por injeção de dependência.** O pipeline recebe os clientes prontos, então os 39 testes rodam com fakes, sem custo e sem rede.
+**Contrato único de consulta.** `responder()` devolve uma `Consulta` com tudo o que aconteceu: documentos e scores, tokens, latência por etapa, se recusou (e por quê) e erro **tipado** (rate limit, filtro de conteúdo, falha de busca...). A CLI e o `eval.py` consomem o mesmo objeto, então a avaliação mede exatamente o caminho de produção, inclusive a recusa sem GPT quando a busca não traz documentos. Falha técnica nunca vira recusa: uma queda do Search aparece como erro, e não como "não encontrei informações".
+
+**Testabilidade por injeção de dependência.** O pipeline recebe os clientes prontos, então os testes rodam com fakes, sem custo e sem rede.
 
 ## 4. Avaliação
 

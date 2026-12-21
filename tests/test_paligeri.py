@@ -13,6 +13,10 @@ import os
 import tempfile
 import unittest
 
+from paligeri.contrato import (
+    ERRO_BUSCA, ERRO_EMBEDDING, ERRO_FILTRO, ERRO_RATE_LIMIT, ERRO_VAZIA, FRASE_RECUSA,
+    RECUSA_MODELO, RECUSA_SEM_DOCS, DocRecuperado, Geracao, Uso,
+)
 from paligeri.eval import avaliar_retrieval, hit_at_k, reciprocal_rank, resumir
 from paligeri.indexer import DEFAULT_DOCS_PATH, Indexer
 from paligeri.loader import MAX_CHARS, dividir_texto, gerar_documentos, ler_markdown, slug
@@ -25,9 +29,10 @@ from paligeri.setup_search import carregar_regras_sinonimos
 # ============================================================================
 
 class FakeOpenAI:
-    def __init__(self, embedding=(0.1, 0.2), resposta="Resposta: ok"):
+    def __init__(self, embedding=(0.1, 0.2), resposta="Resposta: ok", erro=None):
         self.embedding = list(embedding) if embedding is not None else None
         self.resposta = resposta
+        self.erro = erro
         self.contextos = []
 
     def gerar_embedding(self, texto):
@@ -35,7 +40,9 @@ class FakeOpenAI:
 
     def gerar_resposta(self, query, contexto):
         self.contextos.append(contexto)
-        return self.resposta
+        if self.erro:
+            return Geracao(texto=None, erro=self.erro)
+        return Geracao(self.resposta, Uso(100, 20, 5), "stop")
 
     def gerar_embeddings(self, textos):
         self.lotes = getattr(self, "lotes", []) + [len(textos)]
@@ -47,19 +54,23 @@ class FakeOpenAI:
 
 
 class FakeSearch:
-    """Devolve ids diferentes para busca vetorial e híbrida."""
+    """Devolve ids diferentes para busca vetorial e híbrida. falha=True simula erro."""
 
-    def __init__(self, vetorial_ids=("doc2", "doc1"), hibrida_ids=("doc1", "doc2")):
+    def __init__(self, vetorial_ids=("doc2", "doc1"), hibrida_ids=("doc1", "doc2"),
+                 falha=False):
         self.vetorial_ids = vetorial_ids
         self.hibrida_ids = hibrida_ids
+        self.falha = falha
         self.chamadas = []
 
     def buscar(self, embedding, top_k=3, texto=None):
         self.chamadas.append({"top_k": top_k, "texto": texto})
+        if self.falha:
+            return None
         ids = self.hibrida_ids if texto else self.vetorial_ids
         return [
-            {"id": i, "titulo": f"T-{i}", "conteudo": f"C-{i}", "categoria": "X"}
-            for i in ids[:top_k]
+            DocRecuperado(i, f"T-{i}", f"C-{i}", "X", score=1.0 / (pos + 1))
+            for pos, i in enumerate(ids[:top_k])
         ]
 
 
@@ -158,12 +169,55 @@ class TestRAGPipeline(unittest.TestCase):
         RAGPipeline(openai, FakeSearch()).responder("dor?")
         self.assertIn("Documento 1 - T-doc1:\nC-doc1", openai.contextos[0])
 
-    def test_falha_no_embedding_retorna_none(self):
-        self.assertIsNone(RAGPipeline(FakeOpenAI(embedding=None), FakeSearch()).responder("x"))
+    def test_falha_no_embedding_vira_erro_tipado(self):
+        c = RAGPipeline(FakeOpenAI(embedding=None), FakeSearch()).responder("x")
+        self.assertEqual(c.erro, ERRO_EMBEDDING)
+        self.assertIsNone(c.resposta)
+        self.assertFalse(c.ok)
 
-    def test_sem_documentos_retorna_recusa(self):
-        resposta = RAGPipeline(FakeOpenAI(), FakeSearch((), ())).responder("x")
-        self.assertIn("Não encontrei informações suficientes", resposta)
+    def test_sem_documentos_recusa_sem_chamar_gpt(self):
+        openai = FakeOpenAI()
+        c = RAGPipeline(openai, FakeSearch((), ())).responder("x")
+        self.assertEqual(c.resposta, FRASE_RECUSA)
+        self.assertTrue(c.recusou)
+        self.assertEqual(c.motivo_recusa, RECUSA_SEM_DOCS)
+        self.assertEqual(openai.contextos, [])  # GPT não foi chamado
+
+    def test_falha_da_busca_nao_vira_recusa(self):
+        """Queda do Search é erro técnico, não "não há documentos"."""
+        openai = FakeOpenAI()
+        c = RAGPipeline(openai, FakeSearch(falha=True)).responder("x")
+        self.assertEqual(c.erro, ERRO_BUSCA)
+        self.assertFalse(c.recusou)
+        self.assertEqual(openai.contextos, [])
+
+    def test_recusa_do_modelo_e_identificada(self):
+        c = RAGPipeline(FakeOpenAI(resposta=FRASE_RECUSA), FakeSearch()).responder("x")
+        self.assertTrue(c.recusou)
+        self.assertEqual(c.motivo_recusa, RECUSA_MODELO)
+        self.assertTrue(c.ok)
+
+    def test_erro_de_geracao_fica_na_consulta(self):
+        c = RAGPipeline(FakeOpenAI(erro=ERRO_RATE_LIMIT), FakeSearch()).responder("x")
+        self.assertEqual(c.erro, ERRO_RATE_LIMIT)
+        self.assertIsNone(c.resposta)
+        self.assertFalse(c.recusou)
+
+    def test_consulta_registra_docs_scores_uso_e_latencias(self):
+        c = RAGPipeline(FakeOpenAI(), FakeSearch()).responder("x", top_k=2)
+        self.assertEqual([d.id for d in c.docs], ["doc1", "doc2"])
+        self.assertEqual([d.score for d in c.docs], [1.0, 0.5])
+        self.assertEqual(c.uso, Uso(100, 20, 5))
+        self.assertEqual(set(c.latencias_ms), {"embedding", "busca", "geracao", "total"})
+        self.assertIn("T-doc1", c.contexto)
+
+    def test_resposta_fixa_substitui_so_a_geracao(self):
+        openai = FakeOpenAI()
+        c = RAGPipeline(openai, FakeSearch()).responder("x", resposta_fixa="antiga")
+        self.assertEqual(c.resposta, "antiga")
+        self.assertEqual(openai.contextos, [])   # gerador não chamado
+        self.assertEqual(len(c.docs), 2)         # retrieval rodou normalmente
+        self.assertNotIn("geracao", c.latencias_ms)
 
 
 # ============================================================================
@@ -190,6 +244,10 @@ class TestMetricas(unittest.TestCase):
         self.assertEqual(len(linhas), 1)
         self.assertEqual(resumir(linhas, "vetorial", 2)["mrr"], 0.5)  # doc1 em 2º
         self.assertEqual(resumir(linhas, "hibrida", 2)["mrr"], 1.0)   # doc1 em 1º
+
+    def test_falha_da_busca_interrompe_avaliacao_de_retrieval(self):
+        casos = [{"id": "q1", "tipo": "t", "pergunta": "p", "esperados": ["doc1"]}]
+        self.assertIsNone(avaliar_retrieval(FakeOpenAI(), FakeSearch(falha=True), casos, k=2))
 
     def test_golden_set_valido(self):
         from paligeri.eval import carregar_golden
@@ -221,18 +279,39 @@ class TestJuiz(unittest.TestCase):
     def test_juiz_externo_e_usado_no_lugar_do_gerador(self):
         from paligeri.eval import avaliar_geracao
         gerador, juiz = FakeOpenAI(), FakeJuiz()
-        res = avaliar_geracao(gerador, RAGPipeline(gerador, FakeSearch()),
+        res = avaliar_geracao(RAGPipeline(gerador, FakeSearch()),
                               self.CASOS, k=2, juiz=juiz)
         self.assertEqual(juiz.chamadas, 1)  # só o caso dentro do escopo é julgado
         self.assertEqual(res[0]["faithfulness"], 4)
         self.assertEqual(res[0]["docs_contexto"], ["doc1", "doc2"])
+        self.assertEqual(res[0]["uso"]["tokens_entrada"], 100)
+        self.assertIn("total", res[0]["latencias_ms"])
+
+    def test_eval_usa_o_caminho_do_pipeline_sem_docs(self):
+        """Sem docs, o eval recusa sem chamar o GPT — igual à produção."""
+        from paligeri.eval import avaliar_geracao
+        gerador = FakeOpenAI()
+        res = avaliar_geracao(RAGPipeline(gerador, FakeSearch((), ())),
+                              self.CASOS[1:], k=2, juiz=FakeJuiz())
+        self.assertEqual(gerador.contextos, [])
+        self.assertTrue(res[0]["correto"])
+        self.assertEqual(res[0]["motivo_recusa"], RECUSA_SEM_DOCS)
+
+    def test_falha_tecnica_e_registrada_e_nao_julgada(self):
+        from paligeri.eval import avaliar_geracao
+        juiz = FakeJuiz()
+        res = avaliar_geracao(RAGPipeline(FakeOpenAI(erro=ERRO_VAZIA), FakeSearch()),
+                              self.CASOS, k=2, juiz=juiz)
+        self.assertEqual(juiz.chamadas, 0)
+        self.assertEqual(res[0]["erro"], ERRO_VAZIA)
+        self.assertNotIn("correto", res[1])  # fora do escopo com erro não conta como acerto
 
     def test_rejulgar_reaproveita_respostas_sem_chamar_o_gerador(self):
         from paligeri.eval import avaliar_geracao
         gerador = FakeOpenAI()
         salvas = {"q1": "resposta antiga",
                   "q2": "Não encontrei informações suficientes nos documentos."}
-        res = avaliar_geracao(gerador, RAGPipeline(gerador, FakeSearch()), self.CASOS,
+        res = avaliar_geracao(RAGPipeline(gerador, FakeSearch()), self.CASOS,
                               k=2, juiz=FakeJuiz(), respostas_salvas=salvas)
         self.assertEqual(gerador.contextos, [])  # gerar_resposta nunca foi chamado
         self.assertEqual(res[0]["resposta"], "resposta antiga")
@@ -244,7 +323,7 @@ class TestJuiz(unittest.TestCase):
                  for i in range(5)]
         gerador, juiz = FakeOpenAI(), FakeJuiz(notas=None)  # juiz sempre falha
         with self.assertRaises(RuntimeError):
-            avaliar_geracao(gerador, RAGPipeline(gerador, FakeSearch()), casos, k=2, juiz=juiz)
+            avaliar_geracao(RAGPipeline(gerador, FakeSearch()), casos, k=2, juiz=juiz)
         self.assertEqual(juiz.chamadas, 2)  # parou na 2ª falha, não tentou os 5
 
     def test_json_invalido_do_juiz_nao_quebra(self):
@@ -301,6 +380,64 @@ class TestParametrosModelo(unittest.TestCase):
         self.assertGreater(p["max_completion_tokens"], 800)  # margem p/ raciocínio
         self.assertEqual(p["reasoning_effort"], "low")
 
+    def _cliente_com_create(self, create):
+        from types import SimpleNamespace as NS
+        cliente = self._cliente(True)
+        cliente._client = NS(chat=NS(completions=NS(create=create)))
+        return cliente
+
+    def test_geracao_devolve_texto_e_tokens(self):
+        from types import SimpleNamespace as NS
+        resp = NS(choices=[NS(message=NS(content="Resposta: ok"), finish_reason="stop")],
+                  usage=NS(prompt_tokens=300, completion_tokens=80,
+                           completion_tokens_details=NS(reasoning_tokens=50)))
+        g = self._cliente_com_create(lambda **kw: resp).gerar_resposta("p", "c")
+        self.assertEqual(g.texto, "Resposta: ok")
+        self.assertEqual(g.uso, Uso(300, 80, 50))
+        self.assertIsNone(g.erro)
+
+    def test_prompt_usa_a_frase_de_recusa_do_contrato(self):
+        from types import SimpleNamespace as NS
+        enviados = {}
+        def create(**kw):
+            enviados.update(kw)
+            return NS(choices=[NS(message=NS(content="ok"), finish_reason="stop")], usage=None)
+        self._cliente_com_create(create).gerar_resposta("p", "c")
+        self.assertIn(FRASE_RECUSA, enviados["messages"][0]["content"])
+
+    def test_filtro_de_conteudo_no_prompt_vira_erro_tipado(self):
+        import httpx
+        from openai import BadRequestError
+        def create(**kw):
+            raise BadRequestError(
+                "bloqueado", response=httpx.Response(400, request=httpx.Request("POST", "https://x")),
+                body={"code": "content_filter", "message": "bloqueado"})
+        g = self._cliente_com_create(create).gerar_resposta("p", "c")
+        self.assertEqual(g.erro, ERRO_FILTRO)
+        self.assertIsNone(g.texto)
+
+    def test_filtro_de_conteudo_na_saida_vira_erro_tipado(self):
+        from types import SimpleNamespace as NS
+        resp = NS(choices=[NS(message=NS(content=""), finish_reason="content_filter")], usage=None)
+        g = self._cliente_com_create(lambda **kw: resp).gerar_resposta("p", "c")
+        self.assertEqual(g.erro, ERRO_FILTRO)
+
+    def test_resposta_vazia_por_limite_vira_erro_tipado(self):
+        from types import SimpleNamespace as NS
+        resp = NS(choices=[NS(message=NS(content=""), finish_reason="length")], usage=None)
+        g = self._cliente_com_create(lambda **kw: resp).gerar_resposta("p", "c")
+        self.assertEqual(g.erro, ERRO_VAZIA)
+
+    def test_rate_limit_vira_erro_tipado(self):
+        import httpx
+        from openai import RateLimitError
+        def create(**kw):
+            raise RateLimitError(
+                "limite", response=httpx.Response(429, request=httpx.Request("POST", "https://x")),
+                body=None)
+        self.assertEqual(self._cliente_com_create(create).gerar_resposta("p", "c").erro,
+                         ERRO_RATE_LIMIT)
+
     def test_resposta_vazia_vira_none(self):
         from types import SimpleNamespace as NS
         from paligeri.config import AzureOpenAIClient
@@ -329,7 +466,7 @@ class TestArmadilhas(unittest.TestCase):
         casos = [{"id": "a1", "tipo": "armadilha", "pergunta": "dose?",
                   "esperados": ["doc1"], "proibidos": ["2,5"]}]
         gerador = FakeOpenAI(resposta="Morfina 2,5 mg.")
-        res = avaliar_geracao(gerador, RAGPipeline(gerador, FakeSearch()), casos,
+        res = avaliar_geracao(RAGPipeline(gerador, FakeSearch()), casos,
                               k=2, juiz=FakeJuiz())
         self.assertEqual(res[0]["violacoes"], ["2,5"])
 
@@ -337,7 +474,7 @@ class TestArmadilhas(unittest.TestCase):
         from paligeri.eval import avaliar_geracao
         casos = [{"id": "q1", "tipo": "t", "pergunta": "p", "esperados": ["doc1"]}]
         gerador = FakeOpenAI()
-        res = avaliar_geracao(gerador, RAGPipeline(gerador, FakeSearch()), casos,
+        res = avaliar_geracao(RAGPipeline(gerador, FakeSearch()), casos,
                               k=2, juiz=FakeJuiz())
         self.assertNotIn("violacoes", res[0])
 
